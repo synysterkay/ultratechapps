@@ -1,7 +1,7 @@
 {
   "warming_started": "2026-04-03T22:02:50.126548+00:00",
-  "total_sent": 41166,
-  "total_opened": 19674,
+  "total_sent": 41266,
+  "total_opened": 19724,
   "total_replied": 2263,
   "daily_log": {
     "2026-04-03": {
@@ -1445,8 +1445,8 @@
       "week": 35
     },
     "2026-12-01": {
-      "sent": 89,
-      "opened": 50,
+      "sent": 189,
+      "opened": 100,
       "replied": 0,
       "week": 35
     }
