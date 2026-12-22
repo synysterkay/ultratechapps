@@ -110,13 +110,19 @@ jobs:
           key: thesis-users-snapshot-v1
           restore-keys: |
             thesis-users-snapshot-v1
-          save-always: true
+
 
       - name: Sync bounce and complaint suppressions
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-        run: python -u sync_suppressions.py --days 7 --limit 10000
+        run: |
+          sed -i 's/timeout=45/timeout=100/g' sync_suppressions.py
+          for n in 1 2 3; do
+            python -u sync_suppressions.py --days 7 --limit 10000 && exit 0
+            sleep 10
+          done
+          exit 1
 
       # After cache restore so tonight's metrics overwrite a stale sender_health.json
       - name: Assert ZeptoMail provider
@@ -227,9 +233,13 @@ jobs:
           from pathlib import Path
           p=Path('scripts/gmail_sender.py')
           t=p.read_text()
+          assert t.count('print(f"   ⚠️ Suppression lookup skipped:')==2
+          t=t.replace('print(f"   ⚠️ Suppression lookup skipped:', 'raise SystemExit(f"Suppression lookup failed:').replace('timeout=20,','timeout=90,')
           marker='    def send_email(self, to_email, subject, html_body, from_name=None, tags=None, ref_id=None):'
           assert t.count(marker)==1
           p.write_text(t.replace(marker,marker+"""
+                  if not self._load_suppressions():
+                      raise SystemExit('Missing suppression list')
                   if not hasattr(self.__class__, '_retry_targets'):
                       import json as retry_json
                       with open(os.environ['TARGETS']) as f:
