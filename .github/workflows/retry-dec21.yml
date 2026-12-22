@@ -1,0 +1,260 @@
+name: December 21 credit retry
+on: workflow_dispatch
+permissions:
+  contents: read
+  actions: read
+# Never let two scheduled runs overlap — they'd race on the JSON state
+# files. A queued run waits for the in-flight one rather than cancelling it
+# (cancel-in-progress: false), so a long send is never killed mid-flight.
+concurrency:
+  group: retention-emails
+  cancel-in-progress: false
+
+jobs:
+  retention-emails:
+    if: github.actor == 'synysterkay' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+      
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
+      
+      - name: Select confirmed failures only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(date -u +%F)" = 2026-12-22
+          test "$(date -u +%H)" -lt 9
+          for id in 50767543363 50852706800 50865641988 50876324435; do
+            gh run view "$id" --log > "$RUNNER_TEMP/$id"
+          done
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import re, pathlib,json
+          def logs(run):
+              return pathlib.Path(run).read_text().lower().splitlines()
+          am,pm=map(logs,['50767543363','50852706800'])
+          success=set()
+          for line in pm+logs('50865641988')+logs('50876324435'):
+              if '✅' in line:
+                  success.update(re.findall(r'[^\s:]+@[^\s:]+',line))
+          groups={}
+          for lines in [am,pm]:
+              failed=set()
+              for i,line in enumerate(lines):
+                  if 'credit exhausted' in line:
+                      m=re.search(r'(?:send failed for |❌ )([^\s:]+@[^\s:]+):? (?:result=)?failed$',lines[i+1])
+                      if m: failed.add(m[1])
+                  if '📊' in line:
+                      key=None
+                      if 'summary: sent=' in line and 'soccer' not in locals():
+                          key='soccer'
+                          soccer=True
+                      elif 'total fs2 ever' in line: key='thesis'
+                      elif 'done — sent 0, failed 4' in line: key='notes'
+                      elif 'done — sent 0, failed 60' in line: key='girlfriend'
+                      elif 'crosspromo thesis done' in line: key='cross'
+                      if key: groups.setdefault(key,set()).update(failed-success)
+                      failed=set()
+              del soccer
+          for k,v in groups.items():
+              print(k,len(v))
+              pathlib.Path(k+'.json').write_text(json.dumps(sorted(v)))
+          assert {k:len(v) for k,v in groups.items()} == dict(soccer=28591,thesis=6,notes=0,girlfriend=5,cross=0)
+          PY
+      - name: Install Firebase CLI
+        run: npm install -g firebase-tools
+      
+      - name: Refresh Firebase user exports
+        env:
+          FIREBASE_TOKEN: ${{ secrets.FIREBASE_TOKEN }}
+        run: python -c "from scripts.firebase_user_loader import FirebaseUserLoader; FirebaseUserLoader().refresh_exports()"
+      
+      - name: Restore retention state cache
+        uses: actions/cache@v5
+        with:
+          fail-on-cache-miss: true
+          path: |
+            cache/retention_state.json
+            cache/sender_health.json
+            cache/*_state.json
+            cache/daily_recipient_sends.json
+            cache/ong_daily_quota.json
+            cache/kaynel_daily_quota.json
+            cache/onbrief_daily_quota.json
+            cache/vowcraft_daily_quota.json
+            cache/thesis_volume_sends.json
+            cache/onbrief_templates/
+            cache/vowcraft_templates/
+            cache/thesis_templates/
+            cache/thesis_users_snapshot.json
+          key: retention-state-dec21-retry-${{ github.run_id }}
+          restore-keys: |
+            retention-state-639
+
+      - name: Restore Thesis Firestore snapshot
+        uses: actions/cache@v5
+        with:
+          path: cache/thesis_users_snapshot.json
+          key: thesis-users-snapshot-v1
+          restore-keys: |
+            thesis-users-snapshot-v1
+          save-always: true
+
+      - name: Sync bounce and complaint suppressions
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python -u sync_suppressions.py --days 7 --limit 10000
+
+      # After cache restore so tonight's metrics overwrite a stale sender_health.json
+      - name: Assert ZeptoMail provider
+        env:
+          EMAIL_PROVIDER: ${{ secrets.EMAIL_PROVIDER }}
+        run: |
+          P="$(echo "${EMAIL_PROVIDER:-}" | tr '[:upper:]' '[:lower:]')"
+          if [ "$P" != "zeptomail" ]; then
+            echo "❌ EMAIL_PROVIDER secret must be 'zeptomail' (got '${EMAIL_PROVIDER:-empty}')"
+            exit 1
+          fi
+          echo "✅ EMAIL_PROVIDER=zeptomail"
+
+      - name: Run retention email campaign
+        # Cap below GitHub's 6h job limit so that if the loading/send phase
+        # runs long, THIS step times out (not the whole job) and control falls
+        # through to "Save state" (if: always()) — which is what froze before
+        # when the 6h limit killed the job mid git-commit and state never
+        # persisted. The script also self-stops via MAX_RUN_SECONDS before this.
+        timeout-minutes: 300
+        env:
+          EMAIL_PROVIDER: ${{ secrets.EMAIL_PROVIDER }}
+          SMTP2GO_API_KEY: ${{ secrets.SMTP2GO_API_KEY }}
+          ZEPTOMAIL_API_KEY: ${{ secrets.ZEPTOMAIL_API_KEY }}
+          ZEPTOMAIL_BREAKUP_API_KEY: ${{ secrets.ZEPTOMAIL_BREAKUP_API_KEY }}
+          ZEPTOMAIL_API_URL: https://api.zeptomail.eu/v1.1/email
+          ZEPTOMAIL_THESIS_SENDER_EMAIL: hello@thesisgenerator.io
+          ZEPTOMAIL_THESIS_SENDER_NAME: Thesis Generator
+          PREDICTIFY_ZEPTOMAIL_SENDER_EMAIL: hello@predictifyfootball.com
+          PREDICTIFY_ZEPTOMAIL_SENDER_NAME: Predictify
+          THESIS_SENDER_EMAIL: hello@thesisgenerator.io
+          ZEPTOMAIL_PASSED_AI_SENDER_EMAIL: hello@passedai.io
+          ZEPTOMAIL_PASSED_AI_SENDER_NAME: Alex
+          ZEPTOMAIL_BREAKUP_SENDER_EMAIL: hello@breakuprelief.com
+          ZEPTOMAIL_SELKA_SENDER_EMAIL: selka@breakuprelief.com
+          ZEPTOMAIL_ONG_SENDER_EMAIL: hello@kaynel.solutions
+          ZEPTOMAIL_ONG_SENDER_NAME: ONG
+          ZEPTOMAIL_ONBRIEF_SENDER_EMAIL: hello@kaynel.solutions
+          ZEPTOMAIL_ONBRIEF_SENDER_NAME: Onbrief
+          ONG_DAILY_SEND_CAP: "38"
+          ONBRIEF_DAILY_SEND_CAP: "38"
+          VOWCRAFT_DAILY_SEND_CAP: "38"
+          KAYNEL_DAILY_SEND_CAP: "150"
+          EMAIL_HEALTH_GATE: "1"
+          EMAIL_ONE_PER_DAY: "1"
+          THESIS_SENDER_NAME: Thesis Generator
+          EMAIL_SENDING_PAUSED: ${{ secrets.EMAIL_SENDING_PAUSED }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          MAILGUN_API_KEY: ${{ secrets.MAILGUN_API_KEY }}
+          MAILGUN_DOMAIN: ${{ secrets.MAILGUN_DOMAIN }}
+          MAILGUN_SENDER_EMAIL: ${{ secrets.MAILGUN_SENDER_EMAIL }}
+          MAILGUN_SELKA_SENDER_EMAIL: ${{ secrets.MAILGUN_SELKA_SENDER_EMAIL }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          FIREBASE_TOKEN: ${{ secrets.FIREBASE_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          # Predictify-app Supabase (different project from marketing-tool's
+          # Supabase) — holds predictions, user_leagues, user_picks. Used by
+          # predictify_v2/* for behavioral trigger evaluation.
+          PREDICTIFY_SUPABASE_URL: ${{ secrets.PREDICTIFY_SUPABASE_URL }}
+          PREDICTIFY_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.PREDICTIFY_SUPABASE_SERVICE_ROLE_KEY }}
+          PREDICTIFY_UNSUBSCRIBE_SECRET: ${{ secrets.PREDICTIFY_UNSUBSCRIBE_SECRET }}
+          # Predictify v2 behavioral (P0/P1, predictifyfootball.com via ZeptoMail)
+          PREDICTIFY_ACTIVE_TRIGGERS: p0p1
+          PREDICTIFY_DISABLE_FOUNDER_FALLBACK: "0"
+          FOUNDER_STORY_LAPSED_DAYS: "14"
+          FOUNDER_STORY_V2_GAP_DAYS: "7"
+          V2_DAILY_SEND_CAP: "563"
+          # Daily chunked backfill — one pass per cron run until cohort is done.
+          FOUNDER_STORY_SEND_CAP: "375"
+          FOUNDER_STORY_V2_SEND_CAP: "225"
+          FOUNDER_STORY_HORSE_SEND_CAP: "150"
+          FOUNDER_STORY_THESIS_DAILY_CAP: "150"
+          FOUNDER_STORY_THESIS_BACKFILL_DAILY_CAP: "250"
+          FOUNDER_STORY_THESIS_2_BACKFILL_DAILY_CAP: "188"
+          # Manual bulk backfill (workflow_dispatch only).
+          FOUNDER_STORY_BULK_SEND_CAP: "2000"
+          FOUNDER_STORY_PASSES: "1"
+          RESEND_SEND_DELAY_SECONDS: "0.25"
+          ZEPTOMAIL_SEND_DELAY_SECONDS: "0.35"
+          # Soft Thesis daily cap while ramping on ZeptoMail / thesisgenerator.io.
+          THESIS_DAILY_SEND_CAP_DISABLED: "0"
+          # Use the restored send ledger while the aggregate query is unavailable.
+          THESIS_VOLUME_USE_LEDGER: "1"
+          THESIS_DAILY_SEND_CAP_BASE: "500"
+          THESIS_DAILY_SEND_CAP_MAX: "688"
+          # Prefer cached Thesis Firestore users so a 429 cannot stall the job.
+          THESIS_FIRESTORE_SNAPSHOT_FIRST: "1"
+          THESIS_FIRESTORE_SNAPSHOT_MIN: "1000"
+          THESIS_FIRESTORE_SNAPSHOT_MAX_AGE_HOURS: "720"
+          # Crosspromotion Thesis phase 1 (ZeptoMail / passedai.io)
+          CROSSPROMO_ENABLED: "1"
+          FRESH_START_FOUNDER_DAILY_CAP: "150"
+          FRESH_START_TIP_DAILY_CAP: "150"
+          RED_FLAG_FOUNDER_DAILY_CAP: "150"
+          RED_FLAG_TIP_DAILY_CAP: "150"
+          SOULPLAN_FOUNDER_DAILY_CAP: "150"
+          SOULPLAN_TIP_DAILY_CAP: "150"
+          HORSE_RACE_DAY_TIP_DAILY_CAP: "150"
+          CRYPTO_TIP_DAILY_CAP: "150"
+          CROSSPROMO_FS_REDFLAG_DAILY_CAP: "113"
+          CROSSPROMO_REDFLAG_SOULPLAN_DAILY_CAP: "113"
+          CROSSPROMO_DAILY_CAP: "450"
+          CROSSPROMO_ENROLL_CAP: "450"
+          CROSSPROMO_SEND_DELAY_SECONDS: "0.35"
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('scripts/gmail_sender.py')
+          t=p.read_text()
+          marker='    def send_email(self, to_email, subject, html_body, from_name=None, tags=None, ref_id=None):'
+          assert t.count(marker)==1
+          p.write_text(t.replace(marker,marker+"""
+                  if not hasattr(self.__class__, '_retry_targets'):
+                      import json as retry_json
+                      with open(os.environ['TARGETS']) as f:
+                          self.__class__._retry_targets=set(retry_json.load(f))
+                  if to_email.strip().lower() not in self.__class__._retry_targets:
+                      return 'duplicate'
+          """))
+          PY
+          retry_campaign() {
+            group=$1
+            shift
+            export TARGETS="$RUNNER_TEMP/$group.json"
+            "$@" > "$RUNNER_TEMP/$group.log" 2>&1 || echo "$group exited with errors"
+            echo "$group result"
+            grep -Eo '📊 (Summary: sent=[0-9/]+|Done — sent [0-9, a-z]+)|Credit exhausted|ZeptoMail error .[0-9]+.' "$RUNNER_TEMP/$group.log" | sort | uniq -c || true
+          }
+          export PYTHONPATH="$PWD/scripts:$PWD"
+          retry_campaign thesis python scripts/founder_story_thesis_2_sender.py --daily
+          retry_campaign girlfriend python scripts/ai_girlfriend_founder_story_sender.py
+          retry_campaign soccer python -c 'from predictify_v2.orchestrator import run; run()'
+          python - <<'PY'
+          import json,os,pathlib
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])
+          ledger=json.load(open('cache/daily_recipient_sends.json'))
+          assert ledger['date']=='2026-12-22'
+          for group in ('soccer','thesis','girlfriend'):
+              print(group,'in daily ledger:',len(set(ledger['emails']) & set(json.load(open(d/(group+'.json'))))))
+          PY
