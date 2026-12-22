@@ -117,8 +117,20 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
-          sed -i 's/timeout=45/timeout=100/g' sync_suppressions.py
-          for n in 1 2 3; do
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('sync_suppressions.py')
+          s=p.read_text()
+          s=s.replace('"event_type": "in.(email.bounced,email.complained)",','"sender_domain": "eq."+domain, "event_type": "eq."+event,')
+          s=s.replace('def fetch_bad_events(url:', 'def fetch_bad_events(domain, event, url:')
+          s=s.replace('events = fetch_bad_events(url, key, days=args.days, limit=args.limit)',"""events = []
+              for domain in ('predictifyfootball.com','thesisgenerator.io','kaynel.solutions','breakuprelief.com','passedai.io'):
+                  for event in ('email.bounced','email.complained'):
+                      events.extend(fetch_bad_events(domain,event,url,key,days=args.days,limit=args.limit))""")
+          assert '"eq."+domain' in s and 'events.extend' in s
+          p.write_text(s.replace('timeout=45','timeout=100'))
+          PY
+          for n in 1 2; do
             python -u sync_suppressions.py --days 7 --limit 10000 && exit 0
             sleep 10
           done
@@ -252,7 +264,7 @@ jobs:
             group=$1
             shift
             export TARGETS="$RUNNER_TEMP/$group.json"
-            "$@" > "$RUNNER_TEMP/$group.log" 2>&1 || echo "$group exited with errors"
+            "$@" > "$RUNNER_TEMP/$group.log" 2>&1 || { echo "$group exited with errors"; grep -Eo '^[a-zA-Z]+Error:|^Suppression lookup failed|^Missing suppression list' "$RUNNER_TEMP/$group.log" | tail -2 || true; }
             echo "$group result"
             grep -Eo '📊 (Summary: sent=[0-9/]+|Done — sent [0-9, a-z]+)|Credit exhausted|ZeptoMail error .[0-9]+.' "$RUNNER_TEMP/$group.log" | sort | uniq -c || true
           }
